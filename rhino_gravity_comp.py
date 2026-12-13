@@ -15,6 +15,8 @@ The force is sent straight to the Rhino over HID, the way VPforce's TelemFFB
 does it, on top of whatever the sim and the configurator do.
 
     python rhino_gravity_comp.py --calibrate   # once, hands off (~2 min)
+    python rhino_gravity_comp.py --calibrate --grid   # or: 5x5 roll+pitch grid (~4 min),
+                                                      # when the pull depends on both axes
     python rhino_gravity_comp.py --tune        # optional: nudge the curve
     python rhino_gravity_comp.py               # run while flying
 
@@ -157,7 +159,9 @@ class Shared:
         self.force = (0.0, 0.0)             # (roll, pitch) being applied
         self.cfg = None                     # curves
         self.live = {"pitch": [], "roll": []}   # calibration points so far
-        self.target = None                  # (axis, u) during calibration
+        self.target = None                  # (axis, u) or ("grid", (r, p)) during calibration
+        self.grid_targets = []              # grid calibration: all target positions
+        self.live_grid = []                 # grid calibration: (r, p, fr, fp) measured so far
         self.status = "starting..."
         self.stop = threading.Event()       # Ctrl+C -> stop the worker
         self.done = False
@@ -262,7 +266,7 @@ def load_config():
             cfg[axis]["c"][0] = float(v)
         elif isinstance(v, dict):
             cfg[axis].update(v)
-    for key in ("gain", "gain_pot", "gain_range", "gain_pot_raw", "beep", "beep_step"):
+    for key in ("gain", "gain_pot", "gain_range", "gain_pot_raw", "beep", "beep_step", "grid"):
         if key in raw:
             cfg[key] = raw[key]
     return cfg
@@ -292,7 +296,14 @@ def fit_curve(points):
     # normal equations A^T A c = A^T y
     ata = [[sum(u ** (i + j) for u, _ in points) for j in range(m)] for i in range(m)]
     aty = [sum(f * u ** i for u, f in points) for i in range(m)]
-    # gaussian elimination
+    return solve(ata, aty) + [0.0] * (3 - m)
+
+
+def solve(ata, aty):
+    """Gaussian elimination with pivoting for the small normal equations."""
+    m = len(aty)
+    ata = [row[:] for row in ata]
+    aty = aty[:]
     for col in range(m):
         piv = max(range(col, m), key=lambda r: abs(ata[r][col]))
         ata[col], ata[piv] = ata[piv], ata[col]
@@ -302,8 +313,31 @@ def fit_curve(points):
                 k = ata[r][col] / ata[col][col]
                 ata[r] = [a - k * b for a, b in zip(ata[r], ata[col])]
                 aty[r] -= k * aty[col]
-    c = [aty[i] / ata[i][i] if ata[i][i] else 0.0 for i in range(m)]
-    return c + [0.0] * (3 - m)
+    return [aty[i] / ata[i][i] if ata[i][i] else 0.0 for i in range(m)]
+
+
+# --------------------------------------------------------------------------
+# Grid model (--calibrate --grid): each force component is a smooth surface
+# over BOTH stick axes, f(r, p) = c0 + c1 r + c2 p + c3 r^2 + c4 r p + c5 p^2,
+# so e.g. the roll pull may change when the stick is forward.
+# --------------------------------------------------------------------------
+def poly2d_terms(r, p):
+    return (1.0, r, p, r * r, r * p, p * p)
+
+
+def fit_poly2d(samples):
+    """Least squares over [(r, p, force), ...]; plane only if few points."""
+    m = 6 if len(samples) >= 9 else 3
+    rows = [poly2d_terms(r, p)[:m] for r, p, _ in samples]
+    ata = [[sum(a[i] * a[j] for a in rows) for j in range(m)] for i in range(m)]
+    aty = [sum(a[i] * f for a, (_, _, f) in zip(rows, samples)) for i in range(m)]
+    return solve(ata, aty) + [0.0] * (6 - m)
+
+
+def grid_force(grid, axis, r, p):
+    r = clamp(r, grid["lo"][0], grid["hi"][0])     # never extrapolate
+    p = clamp(p, grid["lo"][1], grid["hi"][1])
+    return sum(c * t for c, t in zip(grid[axis], poly2d_terms(r, p)))
 
 
 # --------------------------------------------------------------------------
@@ -735,6 +769,11 @@ def calibrate(args):
             nap(0.03)
         nap(1.0)
 
+        if args.grid:
+            if grid_calibrate(rh, cfg, args, lim):
+                measured.append("grid")
+            axes = []                          # the grid replaces the per-axis passes
+
         for axis in axes:
             idx = AXES[axis]
             other = 1 - idx
@@ -833,6 +872,8 @@ def calibrate(args):
         if not measured:
             say("Nothing could be measured - the old calibration is kept, nothing saved.")
         else:
+            if "grid" not in measured:
+                cfg.pop("grid", None)          # the newest calibration method wins
             cfg["gain"] = rh.effective_gain()
             save_config(cfg)
             SH.status = "Calibration done and saved - close the window."
@@ -845,6 +886,123 @@ def calibrate(args):
         except Exception:
             pass
         rh.close()
+
+
+def grid_calibrate(rh, cfg, args, lim):
+    """Hold the stick at a grid of (roll, pitch) positions with the temporary
+    spring and find, at each, the roll AND pitch force that cancels gravity."""
+    force = [0.0, 0.0]
+
+    def setf():
+        rh.set_force(force[0], force[1])
+
+    # -- per axis: which way does +force move the stick, and the spring centre?
+    sens, cps = [0.0, 0.0], [1.0, 1.0]
+    rh.spring_set((0.0, 0.0))
+    nap(1.0)
+    for idx, name in ((0, "roll"), (1, "pitch")):
+        force = [0.0, 0.0]
+        force[idx] = +0.1; setf(); nap(1.2)
+        a = rh.average_pos(0.6)[idx]
+        force[idx] = -0.1; setf(); nap(1.2)
+        b = rh.average_pos(0.6)[idx]
+        force[idx] = 0.0; setf(); nap(0.8)
+        sens[idx] = (a - b) / 0.2
+        if abs(sens[idx]) < 0.05:
+            say(f"[{name}] the stick barely reacts to force - is FFB on and the "
+                f"constant-force slider above 0?")
+            return False
+        base = rh.average_pos(0.6)[idx]
+        cp = [0.0, 0.0]
+        cp[idx] = 0.3
+        rh.spring_set(tuple(cp)); nap(1.2)
+        moved = rh.average_pos(0.6)[idx] - base
+        if abs(moved) < 0.6 * 0.3:
+            say(f"[{name}] the calibration spring can't move the stick (moved {moved:+.3f}).\n"
+                f"Something else is holding it: is a sim, TelemFFB or a spring in the "
+                f"configurator's Effects tab active? Close/disable it, or unplug and replug "
+                f"the Rhino, then try again.")
+            raise KeyboardInterrupt
+        cps[idx] = 1.0 if moved >= 0 else -1.0
+        rh.spring_set((0.0, 0.0)); nap(0.8)
+        say(f"[{name}] +force moves stick {'+' if sens[idx] > 0 else '-'} "
+            f"({abs(sens[idx]):.2f}/unit)")
+
+    # -- the grid, walked row by row in a snake so each move is short
+    n, rng = args.grid, args.range
+    vals = [-rng + 2 * rng * i / (n - 1) for i in range(n)]
+    targets = []
+    for j, pt in enumerate(vals):
+        targets += [(rt, pt) for rt in (vals if j % 2 == 0 else vals[::-1])]
+    SH.grid_targets = list(targets)
+    SH.live_grid = []
+    say(f"[grid] measuring {len(targets)} positions ({n} x {n}, up to {rng:.0%} of travel)")
+
+    samples, cp_now, tol = [], (0.0, 0.0), args.tolerance
+    force = [0.0, 0.0]
+    for k, (rt, pt) in enumerate(targets, 1):
+        goal = (rt * cps[0], pt * cps[1])
+        for i in range(1, 26):                     # glide the spring centre over
+            f = i / 25
+            rh.spring_set((cp_now[0] + (goal[0] - cp_now[0]) * f,
+                           cp_now[1] + (goal[1] - cp_now[1]) * f))
+            rh.poll()
+            nap(0.02)
+        cp_now = goal
+        SH.target = ("grid", (rt, pt))
+        nap(0.6)
+        good = 0
+        for _ in range(60):
+            ur, up = rh.average_pos(0.35)
+            er, ep = ur - rt, up - pt
+            say(f"\r[grid {k}/{len(targets)}] target ({rt:+.2f}, {pt:+.2f})  stick "
+                f"({ur:+.3f}, {up:+.3f})  force roll {force[0]:+.3f} pitch {force[1]:+.3f}   ",
+                end="")
+            if abs(er) < tol and abs(ep) < tol:
+                good += 1
+                if good >= 3:
+                    break
+                continue
+            good = 0
+            force[0] = clamp(force[0] + clamp(-0.7 * er / sens[0], -0.05, 0.05), -lim, lim)
+            force[1] = clamp(force[1] + clamp(-0.7 * ep / sens[1], -0.05, 0.05), -lim, lim)
+            setf()
+            nap(0.25)
+        ur, up = rh.average_pos(0.5)
+        ok = (abs(ur - rt) < 3 * tol and abs(up - pt) < 3 * tol
+              and max(abs(force[0]), abs(force[1])) < lim - 1e-6)
+        say(f"\r[grid {k}/{len(targets)}] at ({ur:+.3f}, {up:+.3f}) gravity needs roll "
+            f"{force[0]:+.3f} pitch {force[1]:+.3f}{'' if ok else '   (not settled - skipped)'}"
+            f"          ")
+        if ok:
+            samples.append((round(ur, 4), round(up, 4), round(force[0], 4), round(force[1], 4)))
+            SH.live_grid = list(samples)
+            SH.live["roll"].append((ur, force[0]))
+            SH.live["pitch"].append((up, force[1]))
+
+    # -- back to the centre, forces off
+    for i in range(1, 26):
+        f = 1 - i / 25
+        rh.spring_set((cp_now[0] * f, cp_now[1] * f))
+        nap(0.02)
+    force = [0.0, 0.0]
+    setf()
+    SH.target = None
+    if len(samples) < 4:
+        say(f"[grid] only {len(samples)} good positions - not enough, keeping the old setting.")
+        return False
+    g = {"roll": [round(v, 5) for v in fit_poly2d([(r, p, fr) for r, p, fr, _ in samples])],
+         "pitch": [round(v, 5) for v in fit_poly2d([(r, p, fp) for r, p, _, fp in samples])],
+         "lo": [min(s[0] for s in samples), min(s[1] for s in samples)],
+         "hi": [max(s[0] for s in samples), max(s[1] for s in samples)],
+         "points": [list(s) for s in samples]}
+    err_r = max(abs(grid_force(g, "roll", r, p) - fr) for r, p, fr, _ in samples)
+    err_p = max(abs(grid_force(g, "pitch", r, p) - fp) for r, p, _, fp in samples)
+    cfg["grid"] = g
+    SH.cfg = cfg
+    say(f"[grid] {len(samples)} of {len(targets)} positions measured; fit error at most "
+        f"roll {err_r:.3f}, pitch {err_p:.3f}")
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -860,8 +1018,13 @@ def make_forces(cfg, args, knob=None):
         eff = knob.effective() if knob else None
         # --max is the force at the stick (as at 100% gain)
         lim = min(1.0, args.max * 100.0 / max(eff, 1.0)) if eff else min(args.max, 1.0)
-        r = curve_force(cfg["roll"], u[0]) * scale
-        p = curve_force(cfg["pitch"], u[1]) * scale
+        g = cfg.get("grid")
+        if g:                                      # grid calibration: both axes matter
+            r = grid_force(g, "roll", u[0], u[1]) * scale
+            p = grid_force(g, "pitch", u[0], u[1]) * scale
+        else:
+            r = curve_force(cfg["roll"], u[0]) * scale
+            p = curve_force(cfg["pitch"], u[1]) * scale
         if knob:
             knob.clipped = max(abs(r), abs(p)) > lim
         return clamp(r, -lim, lim), clamp(p, -lim, lim)
@@ -1006,8 +1169,10 @@ class GainKnob:
 
 def run(args):
     cfg = load_config()
-    if not cfg["pitch"]["points"] and not any(cfg["pitch"]["c"]):
+    if not cfg.get("grid") and not cfg["pitch"]["points"] and not any(cfg["pitch"]["c"]):
         print("[INFO] Not calibrated yet - run with --calibrate first.")
+    if cfg.get("grid"):
+        print(f"Using the grid calibration ({len(cfg['grid']['points'])} positions).")
     SH.cfg = cfg
     rh = Rhino()
     knob = GainKnob(rh, cfg)
@@ -1061,6 +1226,9 @@ def tune(args):
     rh = Rhino()
     knob = GainKnob(rh, cfg)
     forces = make_forces(cfg, args, knob)
+
+    def c0(axis):                                  # the curve's constant term
+        return cfg["grid"][axis] if cfg.get("grid") else cfg[axis]["c"]
     print("\n=== TRIM ===  let go of the stick; it should stay where you leave it")
     print("  w/s  shift pitch force +/- (W/S = big steps)")
     print("  a/d  shift roll force  +/- (A/D = big steps)")
@@ -1075,7 +1243,7 @@ def tune(args):
             knob.update()
             rh.set_force(*forces(rh.pos))
             if rh.pos and time.time() >= next_status:
-                print(f"\rshift roll {cfg['roll']['c'][0]:+.3f} pitch {cfg['pitch']['c'][0]:+.3f}"
+                print(f"\rshift roll {c0('roll')[0]:+.3f} pitch {c0('pitch')[0]:+.3f}"
                       f" | stick roll {rh.pos[0]:+.3f} pitch {rh.pos[1]:+.3f}   ",
                       end="", flush=True)
                 next_status = time.time() + 0.1
@@ -1089,10 +1257,10 @@ def tune(args):
                 if c == "q":
                     raise KeyboardInterrupt
                 k = knob.scale() or 1.0            # trim in "at the stick" units
-                if c == "w": cfg["pitch"]["c"][0] += step / k
-                if c == "s": cfg["pitch"]["c"][0] -= step / k
-                if c == "d": cfg["roll"]["c"][0] += step / k
-                if c == "a": cfg["roll"]["c"][0] -= step / k
+                if c == "w": c0("pitch")[0] += step / k
+                if c == "s": c0("pitch")[0] -= step / k
+                if c == "d": c0("roll")[0] += step / k
+                if c == "a": c0("roll")[0] -= step / k
             time.sleep(0.004)
     except KeyboardInterrupt:
         pass
@@ -1156,11 +1324,38 @@ def app(worker, title, show, keep_open_when_done):
     # --- plots ----------------------------------------------------------
     PLOTS = {"pitch": (470, 40, 410, 180), "roll": (470, 270, 410, 180)}  # x, y, w, h
 
-    def plot_scale(axis):
+    def curve_fn(axis):
+        """force(u) along this axis; with a grid: the slice through the stick's
+        current position on the other axis."""
         cfg = SH.cfg or {}
-        cur = cfg.get(axis) or empty_curve()
-        vals = [abs(f) for _, f in cur.get("points", [])] + [abs(f) for _, f in SH.live[axis]]
-        vals += [abs(curve_force(cur, u / 10)) for u in range(-10, 11)]
+        g = cfg.get("grid")
+        if g:
+            r0, p0 = SH.pos or (0.0, 0.0)
+            if axis == "pitch":
+                return lambda u: grid_force(g, "pitch", r0, u)
+            return lambda u: grid_force(g, "roll", u, p0)
+        cur = cfg.get(axis)
+        if cur and (cur.get("points") or any(cur["c"])):
+            return lambda u: curve_force(cur, u)
+        return None
+
+    def curve_points(axis):
+        """Measured points for the plot as (u, force, near_current_slice)."""
+        cfg = SH.cfg or {}
+        g = cfg.get("grid")
+        if g:
+            idx = AXES[axis]
+            other = (SH.pos or (0.0, 0.0))[1 - idx]
+            step = (g["hi"][1 - idx] - g["lo"][1 - idx]) / 8 or 0.1
+            return [(pt[idx], pt[2 + idx], abs(pt[1 - idx] - other) <= step)
+                    for pt in g["points"]]
+        return [(u, f, True) for u, f in (cfg.get(axis) or {}).get("points", [])]
+
+    def plot_scale(axis):
+        fn = curve_fn(axis)
+        vals = [abs(f) for _, f, _ in curve_points(axis)] + [abs(f) for _, f in SH.live[axis]]
+        if fn:
+            vals += [abs(fn(u / 10)) for u in range(-10, 11)]
         vals.append(abs(SH.force[AXES[axis]]))
         return max(vals + [0.1]) * 1.25
 
@@ -1183,9 +1378,20 @@ def app(worker, title, show, keep_open_when_done):
         cv.create_line(BX, cy, BX + BS, cy, fill=AX)
         cv.create_text(cx, BY + BS + 14, text="roll", fill=AX, font=("Segoe UI", 9))
         cv.create_text(BX - 14, cy, text="pitch", fill=AX, angle=90, font=("Segoe UI", 9))
+        grid_pts = SH.live_grid if SH.grid_targets else ((SH.cfg or {}).get("grid") or {}).get("points", [])
+        for rt, pt in SH.grid_targets:              # grid still to measure
+            tx, ty = box_xy(rt, pt)
+            cv.create_oval(tx - 3, ty - 3, tx + 3, ty + 3, outline=AX)
+        for pt in grid_pts:                         # grid positions measured
+            tx, ty = box_xy(pt[0], pt[1])
+            cv.create_oval(tx - 3, ty - 3, tx + 3, ty + 3,
+                           fill=LIVE if SH.grid_targets else "", outline=LIVE if SH.grid_targets else PTS)
         if SH.target:
             axis, t = SH.target
-            r, p = (t, 0) if axis == "roll" else (0, t)
+            if axis == "grid":
+                r, p = t
+            else:
+                r, p = (t, 0) if axis == "roll" else (0, t)
             tx, ty = box_xy(r, p)
             cv.create_oval(tx - 9, ty - 9, tx + 9, ty + 9, outline=LIVE, width=2)
         if SH.pos:
@@ -1199,23 +1405,26 @@ def app(worker, title, show, keep_open_when_done):
         for axis, (x0, y0, w, h) in PLOTS.items():
             idx = AXES[axis]
             m = plot_scale(axis)
+            is_grid = bool((SH.cfg or {}).get("grid"))
             cv.create_text(x0, y0 - 14, anchor="w", fill=TXT, font=("Segoe UI", 10, "bold"),
-                           text=f"{axis.capitalize()}: force needed vs stick position")
+                           text=f"{axis.capitalize()}: force needed vs stick position"
+                                + (f"  (at current {'roll' if axis == 'pitch' else 'pitch'})"
+                                   if is_grid else ""))
             cv.create_text(x0 + w, y0 - 14, anchor="e", fill=AX, font=("Consolas", 9),
                            text=f"+-{m:.2f}")
             cv.create_rectangle(x0, y0, x0 + w, y0 + h, outline=AX)
             cv.create_line(x0, y0 + h / 2, x0 + w, y0 + h / 2, fill=GRID)
             cv.create_line(x0 + w / 2, y0, x0 + w / 2, y0 + h, fill=GRID)
-            cur = (SH.cfg or {}).get(axis)
-            if cur and (cur.get("points") or any(cur["c"])):
+            fn = curve_fn(axis)
+            if fn:
                 pts = []
                 for i in range(101):
                     u = -1 + 2 * i / 100
-                    pts += to_plot(axis, u, curve_force(cur, u), m)
+                    pts += to_plot(axis, u, fn(u), m)
                 cv.create_line(*pts, fill=CURVE, width=2, smooth=True)
-                for u, f in cur.get("points", []):
+                for u, f, near in curve_points(axis):
                     x, y = to_plot(axis, u, f, m)
-                    cv.create_oval(x - 3, y - 3, x + 3, y + 3, outline=PTS)
+                    cv.create_oval(x - 3, y - 3, x + 3, y + 3, outline=PTS if near else GRID)
             for u, f in SH.live[axis]:
                 x, y = to_plot(axis, u, f, m)
                 cv.create_oval(x - 4, y - 4, x + 4, y + 4, fill=LIVE, outline="")
@@ -1385,6 +1594,9 @@ def main():
     ap.add_argument("--calibrate", action="store_true", help="measure gravity across the travel")
     ap.add_argument("--tune", action="store_true", help="trim the curve by hand")
     ap.add_argument("--pitch-only", action="store_true", help="calibrate pitch only")
+    ap.add_argument("--grid", type=int, nargs="?", const=5, metavar="N",
+                    help="calibrate on an N x N grid of roll+pitch positions (default 5), so "
+                         "the force can depend on both axes together")
     ap.add_argument("--gui", action="store_true",
                     help="start with the live window open (default when calibrating)")
     ap.add_argument("--no-gui", action="store_true", help="start with the live window hidden")
@@ -1411,6 +1623,8 @@ def main():
                     help="seconds between 'effect still alive?' checks, 0 = off")
     args = ap.parse_args()
     args.points = max(3, args.points)
+    if args.grid is not None:
+        args.grid = max(3, min(9, args.grid))
     if args.gain_pot or args.gain_range or args.beep or args.beep_step:
         cfg = load_config()
         if args.beep:

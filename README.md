@@ -52,6 +52,7 @@ Calibration measures the pull across the stick's travel by itself, hands off, in
 What happens: the script first clears all effects from the stick. A temporary spring then walks the stick to 7 positions from 70% aft to 70% forward, first in pitch, then in roll. At each one, the script finds the force that holds the stick there and prints it, for example `[pitch] at -0.467 gravity needs -0.411`. It fits a smooth curve through those values and saves it.
 
 - Calibrate pitch only with `--pitch-only`. Measure further out with `--range 0.8`, or at more positions with `--points 9`.
+- **Grid calibration:** `py -3.13 rhino_gravity_comp.py --calibrate --grid` holds the stick at a 5 x 5 grid of roll and pitch positions together, and measures both force components at each. The force then depends on both axes at once, which helps when the pull in one axis changes with the other, as it can with an angled mount (for example, the roll pull changing with the stick forward). It takes about 4 minutes; `--grid 7` measures 49 positions for more detail and takes about twice as long. A normal `--calibrate` afterwards replaces the grid again.
 - A point marked "not settled" is skipped; the curve is fitted through the rest.
 - To recalibrate, run `--calibrate` again. It replaces the old curve.
 
@@ -149,6 +150,7 @@ py -3.13 rhino_gravity_comp.py --help
 | `--clear` | Remove every force effect from the stick (close all sims first) |
 | `--gui` / `--no-gui` | Start with the live window showing / hidden |
 | `--pitch-only` | Calibrate pitch only |
+| `--grid [N]` | Calibrate on an N x N grid of roll and pitch positions together (default 5) |
 | `--points N` | Positions per axis during calibration (default 7) |
 | `--range R` | How far out to measure, as a fraction of full travel (default 0.7) |
 | `--max F` | Force limit at the stick, as a fraction of full force at 100% gain (default 0.6) |
