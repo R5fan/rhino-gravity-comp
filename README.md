@@ -53,6 +53,8 @@ What happens: the script first clears all effects from the stick. A temporary sp
 
 - Calibrate pitch only with `--pitch-only`. Measure further out with `--range 0.8`, or at more positions with `--points 9`.
 - **Grid calibration:** `py -3.13 rhino_gravity_comp.py --calibrate --grid` holds the stick at a 5 x 5 grid of roll and pitch positions together, and measures both force components at each. The force then depends on both axes at once, which helps when the pull in one axis changes with the other, as it can with an angled mount (for example, the roll pull changing with the stick forward). It takes about 4 minutes; `--grid 7` measures 49 positions for more detail and takes about twice as long. A normal `--calibrate` afterwards replaces the grid again.
+
+  ![A 7 x 7 grid calibration in progress: measured positions in yellow, the force curves through the stick's current position, and the log](docs/grid-calibration.png)
 - A point marked "not settled" is skipped; the curve is fitted through the rest.
 - To recalibrate, run `--calibrate` again. It replaces the old curve.
 
