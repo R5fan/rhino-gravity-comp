@@ -36,11 +36,11 @@ All commands below start with `py -3.13` and are run from that folder. If 3.13 i
 
 ## Calibrate once
 
-Calibration measures the pull across the stick's travel by itself, hands off, in about two minutes. It measures the stick, not the sim, so one calibration covers every sim.
+Calibration measures the pull across the stick's travel by itself, hands off, in about four minutes. It measures the stick, not the sim, so one calibration covers every sim.
 
 1. Close every flight sim, and TelemFFB.
 2. In the VPforce configurator, make sure the constant-force slider isn't at 0. If a spring is switched on in the Effects tab, switch it off for the calibration.
-3. Master gain: if you never touch it, leave it as it is. If the script drives it from a pot (see [Master gain from the pot](#master-gain-from-the-pot-optional)), the script calibrates at 50% by itself and puts the gain back afterwards.
+3. Master gain: if you never touch it, leave it as it is. If the script drives it from a pot (see [Master gain from the pot](#master-gain-from-the-pot-optional)), the script calibrates at 100% by itself and puts the gain back afterwards.
 4. Run:
 
    ```
@@ -49,14 +49,27 @@ Calibration measures the pull across the stick's travel by itself, hands off, in
 
 5. Let go of the stick before the 5-second countdown ends, and don't touch it until it says `Saved`.
 
-What happens: the script first clears all effects from the stick. A temporary spring then walks the stick to 7 positions from 70% aft to 70% forward, first in pitch, then in roll. At each one, the script finds the force that holds the stick there and prints it, for example `[pitch] at -0.467 gravity needs -0.411`. It fits a smooth curve through those values and saves it.
+What happens: the script first clears all effects from the stick. A temporary spring then walks the stick over a 5 x 5 grid of roll and pitch positions, up to 70% of the travel each way. At each one, the script finds the force that holds the stick there and prints it, for example `[grid 8/25] at (-0.002, +0.702) gravity needs roll +0.198 pitch +0.098`. It fits a smooth surface through those values and saves it. Because the grid covers roll and pitch together, the force can depend on both at once, which matters on angled mounts (for example, the roll pull changing with the stick forward).
 
-- Calibrate pitch only with `--pitch-only`. Measure further out with `--range 0.8`, or at more positions with `--points 9`.
-- **Grid calibration:** `py -3.13 rhino_gravity_comp.py --calibrate --grid` holds the stick at a 5 x 5 grid of roll and pitch positions together, and measures both force components at each. The force then depends on both axes at once, which helps when the pull in one axis changes with the other, as it can with an angled mount (for example, the roll pull changing with the stick forward). It takes about 4 minutes; `--grid 7` measures 49 positions for more detail and takes about twice as long. A normal `--calibrate` afterwards replaces the grid again.
+![A 7 x 7 grid calibration in progress: measured positions in yellow, the force curves through the stick's current position, and the log](docs/grid-calibration.png)
 
-  ![A 7 x 7 grid calibration in progress: measured positions in yellow, the force curves through the stick's current position, and the log](docs/grid-calibration.png)
-- A point marked "not settled" is skipped; the curve is fitted through the rest.
-- To recalibrate, run `--calibrate` again. It replaces the old curve.
+- A finer grid: `--grid 7` measures 7 x 7 positions (about eight minutes). The grid can be 3 to 9. Measure further out with `--range 0.8`.
+- The old way, one axis at a time (about two minutes): `--per-axis`. With it, `--pitch-only` calibrates pitch only and `--points 9` measures more positions per axis.
+- A point marked "not settled" is skipped; the fit uses the rest.
+- To recalibrate, run `--calibrate` again. It replaces the old calibration.
+
+### End stops and the raw position (RawX/RawY)
+
+On current firmware, change the end stops or range in the configurator only before calibrating, or calibrate again afterwards. The script reads the position the Rhino reports, and with end-stop rescaling that position is stretched. A calibration made under one end-stop setting no longer fits under another.
+
+TelemFFB's code also reads a raw position, RawX/RawY, taken before the rescaling. A calibration based on it keeps fitting whatever the end stops are. When the stick sends it, the script uses it automatically. Firmware 1.0.18-5 doesn't send it yet: its position report is 29 bytes and stops before RawX/RawY. Ask VPforce which firmware adds it.
+
+The script says which position it uses when it starts:
+
+- `Stick position: RAW` – end stops can be changed freely after calibrating.
+- `Stick position: RESCALED X/Y` – calibrate again after changing the end stops or range.
+
+The status line while flying shows the same, as `stick (raw)` or `stick (xy)`. A calibration made with the rescaled position keeps using it, even on firmware that sends the raw one; calibrate once more to switch.
 
 **Trim (optional):** `py -3.13 rhino_gravity_comp.py --tune` shifts the whole curve up or down. Use `w`/`s` for pitch and `a`/`d` for roll (capitals take bigger steps), Enter to save and `q` to quit without saving. Use it if the stick creeps the same way at every position.
 
@@ -85,7 +98,7 @@ If you use a pot on the stick as master gain, the script can take that job over,
    ```
 
    It reports where it found the pot and its range, for example `Found the pot: byte 11, 16-bit, range 0-4080`. Where the pot shows up in the stick's data can differ between firmware versions, which is why it's located rather than assumed.
-3. Calibrate once with this version, then fly as usual. With a pot set up, calibration runs at 50% master gain by itself and puts the gain back afterwards, so the pot's position doesn't matter.
+3. Calibrate once with this version, then fly as usual. With a pot set up, calibration runs at 100% master gain by itself and puts the gain back afterwards, so the pot's position doesn't matter.
 
 While the script runs, turning the pot moves the configurator's Master Gain slider, and the script scales its own force to match. The status line shows the current gain and the pot's raw value.
 
@@ -138,6 +151,7 @@ Check the result with no centering force: let go of the stick aft, at centre and
 | Stick holds in the middle but drifts near the ends | Recalibrate with `--range 0.8` so the curve covers more of the travel. |
 | Force feels wrong after changing master gain | If you turned a pot that's set to Master Gain in the configurator: the script can't see it. Put the pot back where it was, or let the script control master gain (see [Master gain from the pot](#master-gain-from-the-pot-optional)). Changes made with the configurator's slider are followed automatically. |
 | Stick sags again mid-flight | Press `R`. |
+| Force no longer fits after changing the end stops | Calibrate again. Only a script that reports "Stick position: RAW" is unaffected (see [End stops and the raw position](#end-stops-and-the-raw-position-rawxrawy)). |
 
 ## All options
 
@@ -147,13 +161,14 @@ py -3.13 rhino_gravity_comp.py --help
 
 | Option | What it does |
 | --- | --- |
-| `--calibrate` | Measure the gravity pull across the travel and save the curve |
+| `--calibrate` | Measure the gravity pull on a 5 x 5 grid of positions and save it |
 | `--tune` | Trim the saved curve by hand |
 | `--clear` | Remove every force effect from the stick (close all sims first) |
 | `--gui` / `--no-gui` | Start with the live window showing / hidden |
-| `--pitch-only` | Calibrate pitch only |
-| `--grid [N]` | Calibrate on an N x N grid of roll and pitch positions together (default 5) |
-| `--points N` | Positions per axis during calibration (default 7) |
+| `--grid N` | Grid size for calibration, N x N positions, 3 to 9 (default 5) |
+| `--per-axis` | Calibrate the old way, one axis at a time |
+| `--pitch-only` | Calibrate pitch only (one axis at a time) |
+| `--points N` | Positions per axis with `--per-axis` (default 7) |
 | `--range R` | How far out to measure, as a fraction of full travel (default 0.7) |
 | `--max F` | Force limit at the stick, as a fraction of full force at 100% gain (default 0.6) |
 | `--find-pot` | Locate the pot in the stick's data and let it drive Master Gain (saved) |

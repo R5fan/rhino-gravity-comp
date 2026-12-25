@@ -14,9 +14,9 @@ cancels gravity at the stick's CURRENT position (updated ~200x per second).
 The force is sent straight to the Rhino over HID, the way VPforce's TelemFFB
 does it, on top of whatever the sim and the configurator do.
 
-    python rhino_gravity_comp.py --calibrate   # once, hands off (~2 min)
-    python rhino_gravity_comp.py --calibrate --grid   # or: 5x5 roll+pitch grid (~4 min),
-                                                      # when the pull depends on both axes
+    python rhino_gravity_comp.py --calibrate   # once, hands off: 5x5 roll+pitch grid (~4 min)
+    python rhino_gravity_comp.py --calibrate --grid 7  # finer grid (7x7, ~8 min)
+    python rhino_gravity_comp.py --calibrate --per-axis  # old way: one axis at a time (~2 min)
     python rhino_gravity_comp.py --tune        # optional: nudge the curve
     python rhino_gravity_comp.py               # run while flying
 
@@ -153,9 +153,17 @@ def clamp(v, lo, hi):
 # --------------------------------------------------------------------------
 # State shared with the optional GUI (written by the worker, read by the GUI)
 # --------------------------------------------------------------------------
+# Which stick position to use. Newer firmware also sends RawX/RawY (bytes 29-32
+# of the input report): the position BEFORE end-stop rescaling. A calibration
+# made with those keeps fitting when the end-stop / range settings change.
+RAW_POS_OFFSET = 29
+POS_SOURCE = {"want": "xy"}     # "raw" = RawX/RawY when the stick sends them
+
+
 class Shared:
     def __init__(self):
         self.pos = None                     # (roll, pitch) -1..1
+        self.pos_src = None                 # which stick position is in use, for display
         self.force = (0.0, 0.0)             # (roll, pitch) being applied
         self.cfg = None                     # curves
         self.live = {"pitch": [], "roll": []}   # calibration points so far
@@ -266,7 +274,8 @@ def load_config():
             cfg[axis]["c"][0] = float(v)
         elif isinstance(v, dict):
             cfg[axis].update(v)
-    for key in ("gain", "gain_pot", "gain_range", "gain_pot_raw", "beep", "beep_step", "grid"):
+    for key in ("gain", "gain_pot", "gain_range", "gain_pot_raw", "beep", "beep_step", "grid",
+                "pos_source"):
         if key in raw:
             cfg[key] = raw[key]
     return cfg
@@ -393,6 +402,7 @@ class Rhino:
         self.fx = self.fy = 0.0          # wanted force (roll, pitch), -1..1
         self.pos = None                  # filtered (roll, pitch) -1..1
         self.raw_pos = None
+        self.pos_src = None              # "raw" or "xy": what the last report gave
         self.last_report_t = 0.0
         self.spring_id = None
         self.closing = False
@@ -487,6 +497,11 @@ class Rhino:
             return True
         if latest:
             _, x, y = struct.unpack_from("<Bhh", latest)
+            if POS_SOURCE["want"] == "raw" and len(latest) >= RAW_POS_OFFSET + 4:
+                x, y = struct.unpack_from("<hh", latest, RAW_POS_OFFSET)
+                self.pos_src = "raw"
+            else:
+                self.pos_src = "xy"
             self.last_input = latest
             if len(latest) >= 11:
                 z, rz, ry, rx, sl = struct.unpack_from("<hBBBB", latest, 5)
@@ -504,6 +519,7 @@ class Rhino:
             self.raw_pos = raw
             self.last_report_t = now
             SH.pos = self.pos
+            SH.pos_src = "RAW position" if self.pos_src == "raw" else "rescaled position"
         return reset
 
     def average_pos(self, seconds):
@@ -714,21 +730,81 @@ class Rhino:
 # --------------------------------------------------------------------------
 # Calibration
 # --------------------------------------------------------------------------
+SPRING_FOLLOW = [1.0]      # how far the stick follows the calibration spring (1 = fully)
+
+def settle():
+    """(step gain, wait) for the force search: a weak spring settles slowly,
+    so take smaller steps and wait longer, or the search keeps overshooting."""
+    f = SPRING_FOLLOW[0]
+    return 0.7 * f, 0.25 / f
+
+def raw_pos_ok(rh):
+    """True if this stick sends a live RawX/RawY (checked for half a second)."""
+    end = time.time() + 0.5
+    seen = live = False
+    while time.time() < end:
+        rh.poll()
+        r = rh.last_input
+        if len(r) >= RAW_POS_OFFSET + 4:
+            seen = True
+            rx, ry = struct.unpack_from("<hh", r, RAW_POS_OFFSET)
+            if (rx, ry) != (0, 0):           # firmware without them sends zeros
+                live = True
+        time.sleep(0.01)
+    return seen and live
+
+
+def pos_source_text():
+    if POS_SOURCE["want"] == "raw":
+        return ("Stick position: RAW (RawX/RawY, before end-stop rescaling) - you can change "
+                "the end stops without calibrating again.")
+    return ("Stick position: RESCALED X/Y (this firmware doesn't send the raw position) - "
+            "if you change the end stops or range, calibrate again.")
+
+
+def use_saved_pos_source(rh, cfg):
+    """Read the position the same way the calibration did. False = can't."""
+    POS_SOURCE["want"] = cfg.get("pos_source", "xy")
+    if POS_SOURCE["want"] == "raw" and not raw_pos_ok(rh):
+        say("[WARN] The calibration used the stick's raw position, but the stick doesn't "
+            "send it now (older firmware?). Run --calibrate again.")
+        return False
+    if POS_SOURCE["want"] == "xy" and raw_pos_ok(rh):
+        say("Stick position: RESCALED X/Y, because that's what this calibration used. "
+            "Your stick can send the raw position: calibrate once more and end-stop changes "
+            "won't need a new calibration.")
+    else:
+        say(pos_source_text())
+    return True
+
+
+def weak_spring_note(name, moved):
+    SPRING_FOLLOW[0] = min(SPRING_FOLLOW[0], clamp(abs(moved) / 0.3, 0.25, 1.0))
+    if abs(moved) < 0.6 * 0.3:
+        say(f"[{name}] note: the calibration spring is weak (the stick followed only "
+            f"{abs(moved) / 0.3:.0%} of the way). Calibration still works, it just takes "
+            f"longer. Raising the Spring slider in the configurator helps.")
+
+
 def calibrate(args):
     cfg = load_config()
-    SH.cfg = cfg
+    # the live window shows only what THIS calibration measures, not the old one
+    SH.cfg = {"roll": empty_curve(), "pitch": empty_curve()}
     rh = Rhino()
     rh.reset_device()          # clear leftovers (e.g. a spring from an interrupted run)
+    POS_SOURCE["want"] = "raw" if raw_pos_ok(rh) else "xy"
+    say(pos_source_text())
     gains = rh.get_gains()
     restore_master = None
     if gains and cfg.get("gain_pot"):
         # The pot drives master gain, so its current position says nothing about
-        # the user's normal level: calibrate at a fixed 50%, then put it back.
+        # the user's normal level: calibrate at a fixed 100% (strongest holding
+        # spring; the result is rescaled to any gain), then put it back.
         restore_master = gains[0]
-        rh.set_master_gain(50)
+        rh.set_master_gain(100)
         time.sleep(0.2)
         gains = rh.get_gains()
-        say(f"Master gain set to 50% for calibration (it goes back to {restore_master}% "
+        say(f"Master gain set to 100% for calibration (it goes back to {restore_master}% "
             f"afterwards).")
 
     def put_gain_back():
@@ -738,8 +814,8 @@ def calibrate(args):
 
     if gains and gains[0] * gains[1] / 100.0 < 20:
         if cfg.get("gain_pot"):
-            say(f"The constant-force slider is at {gains[1]}%: too low to calibrate (at 50% "
-                f"master gain it needs at least 40%). Raise it in the configurator, then run "
+            say(f"The constant-force slider is at {gains[1]}%: too low to calibrate (it needs "
+                f"at least 20%). Raise it in the configurator, then run "
                 f"--calibrate again.")
         else:
             say(f"Master gain is {gains[0]}% and the constant-force slider {gains[1]}%: too low "
@@ -759,6 +835,7 @@ def calibrate(args):
     say("Close all flight sims and TelemFFB first. The stick will be moved to several positions by a")
     say("temporary spring while the script finds the force that cancels gravity there.")
     say("LET GO of the stick completely. Starting in 5 s... (Ctrl+C aborts)")
+    SPRING_FOLLOW[0] = 1.0
     try:
         nap(5)
         rh.poll()
@@ -790,12 +867,15 @@ def calibrate(args):
             # -- which way does a positive force move this axis, and how far?
             hold(0.0)
             nap(1.0)
-            force[idx] = +0.1; setf(); nap(1.2)
-            p_plus = rh.average_pos(0.6)[idx]
-            force[idx] = -0.1; setf(); nap(1.2)
-            p_minus = rh.average_pos(0.6)[idx]
-            force[idx] = 0.0; setf(); nap(0.8)
-            sens = (p_plus - p_minus) / 0.2
+            for push in (0.1, 0.3):        # bigger push if a weak spring lets it rest on a stop
+                force[idx] = +push; setf(); nap(1.2)
+                p_plus = rh.average_pos(0.6)[idx]
+                force[idx] = -push; setf(); nap(1.2)
+                p_minus = rh.average_pos(0.6)[idx]
+                force[idx] = 0.0; setf(); nap(0.8)
+                sens = (p_plus - p_minus) / (2 * push)
+                if abs(sens) >= 0.05:
+                    break
             if abs(sens) < 0.05:
                 say(f"[{axis}] the stick barely reacts to force - is FFB on and the "
                       f"constant-force slider above 0? Skipping {axis}.")
@@ -804,13 +884,14 @@ def calibrate(args):
             base = rh.average_pos(0.6)[idx]
             hold(0.3); nap(1.2)
             moved = rh.average_pos(0.6)[idx] - base
-            if abs(moved) < 0.6 * 0.3:      # should follow at least 60% of the way
+            if abs(moved) < 0.25 * 0.3:     # it only has to show the direction
                 say(f"[{axis}] the calibration spring can't move the stick (moved {moved:+.3f}).\n"
                     f"Something else is holding it: is a sim, TelemFFB or a spring in the configurator's "
                     f"Effects tab active? Close/disable it, or unplug and replug the Rhino, "
                     f"then try again.")
                 raise KeyboardInterrupt
             cp_sign = 1.0 if moved >= 0 else -1.0
+            weak_spring_note(axis, moved)
             say(f"[{axis}] +force moves stick {'+' if sens > 0 else '-'} "
                   f"({abs(sens):.2f}/unit), spring centre sign {cp_sign:+.0f}")
 
@@ -839,10 +920,11 @@ def calibrate(args):
                             break
                         continue
                     good = 0
-                    step = clamp(-0.7 * err / sens, -0.05, 0.05)
+                    g_, w_ = settle()
+                    step = clamp(-g_ * err / sens, -0.05, 0.05)
                     force[idx] = clamp(force[idx] + step, -lim, lim)
                     setf()
-                    nap(0.25)
+                    nap(w_)
                 u = rh.average_pos(0.5)[idx]
                 ok = abs(u - t) < 3 * args.tolerance and abs(force[idx]) < lim - 1e-6
                 say(f"\r[{axis}] at {u:+.3f} gravity needs {force[idx]:+.3f}"
@@ -857,6 +939,7 @@ def calibrate(args):
             c = fit_curve(points)
             lo, hi = min(p[0] for p in points), max(p[0] for p in points)
             cfg[axis] = {"c": [round(v, 5) for v in c], "lo": lo, "hi": hi, "points": points}
+            SH.cfg[axis] = cfg[axis]               # show the new curve
             measured.append(axis)
             worst = max(abs(curve_force(cfg[axis], u) - f) for u, f in points)
             say(f"[{axis}] curve: {c[0]:+.3f} {c[1]:+.3f}*u {c[2]:+.3f}*u^2   "
@@ -874,6 +957,12 @@ def calibrate(args):
         else:
             if "grid" not in measured:
                 cfg.pop("grid", None)          # the newest calibration method wins
+            if POS_SOURCE["want"] != cfg.get("pos_source", "xy"):
+                # an axis left over from before was measured in the other position units
+                for axis in AXES:
+                    if axis not in measured and "grid" not in measured:
+                        cfg[axis] = empty_curve()
+            cfg["pos_source"] = POS_SOURCE["want"]
             cfg["gain"] = rh.effective_gain()
             save_config(cfg)
             SH.status = "Calibration done and saved - close the window."
@@ -902,12 +991,15 @@ def grid_calibrate(rh, cfg, args, lim):
     nap(1.0)
     for idx, name in ((0, "roll"), (1, "pitch")):
         force = [0.0, 0.0]
-        force[idx] = +0.1; setf(); nap(1.2)
-        a = rh.average_pos(0.6)[idx]
-        force[idx] = -0.1; setf(); nap(1.2)
-        b = rh.average_pos(0.6)[idx]
-        force[idx] = 0.0; setf(); nap(0.8)
-        sens[idx] = (a - b) / 0.2
+        for push in (0.1, 0.3):            # bigger push if a weak spring lets it rest on a stop
+            force[idx] = +push; setf(); nap(1.2)
+            a = rh.average_pos(0.6)[idx]
+            force[idx] = -push; setf(); nap(1.2)
+            b = rh.average_pos(0.6)[idx]
+            force[idx] = 0.0; setf(); nap(0.8)
+            sens[idx] = (a - b) / (2 * push)
+            if abs(sens[idx]) >= 0.05:
+                break
         if abs(sens[idx]) < 0.05:
             say(f"[{name}] the stick barely reacts to force - is FFB on and the "
                 f"constant-force slider above 0?")
@@ -917,13 +1009,14 @@ def grid_calibrate(rh, cfg, args, lim):
         cp[idx] = 0.3
         rh.spring_set(tuple(cp)); nap(1.2)
         moved = rh.average_pos(0.6)[idx] - base
-        if abs(moved) < 0.6 * 0.3:
+        if abs(moved) < 0.25 * 0.3:
             say(f"[{name}] the calibration spring can't move the stick (moved {moved:+.3f}).\n"
                 f"Something else is holding it: is a sim, TelemFFB or a spring in the "
                 f"configurator's Effects tab active? Close/disable it, or unplug and replug "
                 f"the Rhino, then try again.")
             raise KeyboardInterrupt
         cps[idx] = 1.0 if moved >= 0 else -1.0
+        weak_spring_note(name, moved)
         rh.spring_set((0.0, 0.0)); nap(0.8)
         say(f"[{name}] +force moves stick {'+' if sens[idx] > 0 else '-'} "
             f"({abs(sens[idx]):.2f}/unit)")
@@ -964,10 +1057,11 @@ def grid_calibrate(rh, cfg, args, lim):
                     break
                 continue
             good = 0
-            force[0] = clamp(force[0] + clamp(-0.7 * er / sens[0], -0.05, 0.05), -lim, lim)
-            force[1] = clamp(force[1] + clamp(-0.7 * ep / sens[1], -0.05, 0.05), -lim, lim)
+            g_, w_ = settle()
+            force[0] = clamp(force[0] + clamp(-g_ * er / sens[0], -0.05, 0.05), -lim, lim)
+            force[1] = clamp(force[1] + clamp(-g_ * ep / sens[1], -0.05, 0.05), -lim, lim)
             setf()
-            nap(0.25)
+            nap(w_)
         ur, up = rh.average_pos(0.5)
         ok = (abs(ur - rt) < 3 * tol and abs(up - pt) < 3 * tol
               and max(abs(force[0]), abs(force[1])) < lim - 1e-6)
@@ -999,7 +1093,7 @@ def grid_calibrate(rh, cfg, args, lim):
     err_r = max(abs(grid_force(g, "roll", r, p) - fr) for r, p, fr, _ in samples)
     err_p = max(abs(grid_force(g, "pitch", r, p) - fp) for r, p, _, fp in samples)
     cfg["grid"] = g
-    SH.cfg = cfg
+    SH.cfg = {"roll": empty_curve(), "pitch": empty_curve(), "grid": g}   # show the new surface
     say(f"[grid] {len(samples)} of {len(targets)} positions measured; fit error at most "
         f"roll {err_r:.3f}, pitch {err_p:.3f}")
     return True
@@ -1054,15 +1148,23 @@ class GainKnob:
         self.beep_on = cfg.get("beep", True)
         self.beep_step = max(1, int(cfg.get("beep_step", 2)))
         self.beep_bucket = None
+        self.recent = collections.deque(maxlen=5)   # last pot readings, for a median
         if self.axis == "raw":
-            POT_RAW["spec"] = cfg.get("gain_pot_raw")
-            if not POT_RAW["spec"]:
+            spec = cfg.get("gain_pot_raw")
+            if spec and spec.get("fmt") == "<H" and spec["min"] < 16384 and spec["max"] > 49152:
+                print("\n[WARN] The saved pot setting reads a signed value as unsigned, which "
+                      "makes the gain jump. The pot is ignored until you run --find-pot again.")
+                spec = None
+            POT_RAW["spec"] = spec
+            if not spec:
                 self.axis = None
 
     def pot_fraction(self):
         raw = self.rh.extra.get(self.axis)
         if raw is None:
             return None
+        self.recent.append(raw)
+        raw = _median(self.recent)                 # one wild reading can't move the gain
         if self.axis == "raw":                     # located by --find-pot
             spec = POT_RAW["spec"]
             span = spec["max"] - spec["min"]
@@ -1175,6 +1277,9 @@ def run(args):
         print(f"Using the grid calibration ({len(cfg['grid']['points'])} positions).")
     SH.cfg = cfg
     rh = Rhino()
+    if not use_saved_pos_source(rh, cfg):
+        rh.close()
+        return
     knob = GainKnob(rh, cfg)
     forces = make_forces(cfg, args, knob)
     rh.average_pos(0.2)
@@ -1206,7 +1311,7 @@ def run(args):
                 rh.check_alive()
                 next_check = now + args.check
             if now >= next_status and rh.pos:
-                print(f"\rstick roll {rh.pos[0]:+.3f} pitch {rh.pos[1]:+.3f} | "
+                print(f"\rstick ({rh.pos_src}) roll {rh.pos[0]:+.3f} pitch {rh.pos[1]:+.3f} | "
                       f"force roll {rh.fx:+.3f} pitch {rh.fy:+.3f}{knob.text()}   ",
                       end="", flush=True)
                 next_status = now + 0.25
@@ -1224,6 +1329,9 @@ def tune(args):
     cfg = load_config()
     SH.cfg = cfg
     rh = Rhino()
+    if not use_saved_pos_source(rh, cfg):
+        rh.close()
+        return
     knob = GainKnob(rh, cfg)
     forces = make_forces(cfg, args, knob)
 
@@ -1244,7 +1352,7 @@ def tune(args):
             rh.set_force(*forces(rh.pos))
             if rh.pos and time.time() >= next_status:
                 print(f"\rshift roll {c0('roll')[0]:+.3f} pitch {c0('pitch')[0]:+.3f}"
-                      f" | stick roll {rh.pos[0]:+.3f} pitch {rh.pos[1]:+.3f}   ",
+                      f" | stick ({rh.pos_src}) roll {rh.pos[0]:+.3f} pitch {rh.pos[1]:+.3f}   ",
                       end="", flush=True)
                 next_status = time.time() + 0.1
             while SH.keys:
@@ -1401,7 +1509,7 @@ def app(worker, title, show, keep_open_when_done):
                            fill=CURVE, width=3, arrow="last")
             cv.create_oval(px - 7, py - 7, px + 7, py + 7, fill=NOW, outline="")
             cv.create_text(BX + BS, BY - 10, anchor="e", fill=TXT, font=("Consolas", 9),
-                           text=f"roll {SH.pos[0]:+.3f}  pitch {SH.pos[1]:+.3f}")
+                           text=f"{SH.pos_src or ''} roll {SH.pos[0]:+.3f}  pitch {SH.pos[1]:+.3f}")
         for axis, (x0, y0, w, h) in PLOTS.items():
             idx = AXES[axis]
             m = plot_scale(axis)
@@ -1523,6 +1631,62 @@ def app(worker, title, show, keep_open_when_done):
         pass
 
 
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2]
+
+
+def analyze_pot(samples):
+    """Work out where in the input report the pot is, from reports recorded
+    while the user swept it end to end. Prints what it finds; returns the
+    spec {offset, fmt, min, max} or None.
+
+    For every changed byte we try reading it as 8-bit, 16-bit unsigned and
+    16-bit signed. The right reading moves smoothly: its total movement over
+    the recording is a few sweeps of its range. Wrong readings jump - e.g. a
+    signed value read as unsigned leaps from ~0 to ~65535 whenever it dips
+    below zero - which adds whole ranges of movement, so they lose."""
+    n = min(len(r) for r in samples)
+    changed = [i for i in range(5, n) if len({r[i] for r in samples}) > 1]   # skip id, X, Y
+    print("Bytes that changed:", ", ".join(f"{i} ({min(r[i] for r in samples)}-"
+                                            f"{max(r[i] for r in samples)})" for i in changed)
+          or "none")
+    block = max(1, len(samples) // 300)          # ~300 points, each a median: no noise/spikes
+    cands = []
+    for i in changed:
+        for fmt, size in (("<B", 1), ("<H", 2), ("<h", 2)):
+            if i + size > n:
+                continue
+            raw = [struct.unpack_from(fmt, r, i)[0] for r in samples]
+            vals = [_median(raw[k:k + block]) for k in range(0, len(raw) - block + 1, block)]
+            lo, hi = min(vals), max(vals)
+            if hi - lo < 3:
+                continue
+            full = 256 if size == 1 else 65536
+            # a leap of over half the number range between neighbouring moments =
+            # the reading wraps around (wrong sign, or the low byte of a wider
+            # value); a real pot never does that, even when used end to end
+            if any(abs(a - b) > full // 2 for a, b in zip(vals, vals[1:])):
+                continue
+            travel = sum(abs(a - b) for a, b in zip(vals, vals[1:])) / (hi - lo)
+            if travel < 1.0:                     # never went end to end
+                continue
+            cands.append({"offset": i, "fmt": fmt, "min": lo, "max": hi, "travel": travel,
+                          "distinct": len(set(raw)), "size": size})
+    if not cands:
+        print("Couldn't find anything that moves like a pot. Is it assigned to an axis in the "
+              "configurator (Pot Function)?")
+        return None
+    # smoothest movement wins; among near-equals, the one with the finest steps
+    best_travel = min(c["travel"] for c in cands)
+    near = [c for c in cands if c["travel"] <= 1.5 * best_travel]
+    # (equal detail: the shorter reading, so a neighbouring byte can't sneak in)
+    best = max(near, key=lambda c: (c["distinct"], -c["size"]))
+    kind = {"<B": "8-bit", "<H": "16-bit", "<h": "16-bit signed"}[best["fmt"]]
+    print(f"Found the pot: byte {best['offset']}, {kind}, range {best['min']}-{best['max']}.")
+    return {k: best[k] for k in ("offset", "fmt", "min", "max")}
+
+
 def find_pot(args):
     """Locate the pot in the stick's input report: the user turns it end to
     end while the stick is left alone, and we look at which bytes changed."""
@@ -1550,41 +1714,12 @@ def find_pot(args):
     if len(samples) < 50:
         print("Too few reports from the stick to tell anything.")
         return
-    n = min(len(r) for r in samples)
-    changed = [i for i in range(5, n) if len({r[i] for r in samples}) > 1]   # skip id, X, Y
-    print("Bytes that changed:", ", ".join(f"{i} ({min(r[i] for r in samples)}-"
-                                            f"{max(r[i] for r in samples)})" for i in changed)
-          or "none")
-    # candidates: single bytes and little-endian 16-bit pairs
-    cands = []
-    for i in changed:
-        for fmt, size in (("<B", 1), ("<H", 2), ("<h", 2)):
-            if i + size > n:
-                continue
-            vals = [struct.unpack_from(fmt, r, i)[0] for r in samples]
-            lo, hi = min(vals), max(vals)
-            if hi - lo < 3:
-                continue
-            # a real pot moves smoothly: big jumps between reports mean we are
-            # looking at the low byte of a wider value, or a wrong sign
-            steps = sorted(abs(a - b) for a, b in zip(vals, vals[1:]))
-            typical_big = steps[int(0.99 * (len(steps) - 1))]   # ignore rare spikes
-            smooth = typical_big <= 0.15 * (hi - lo)
-            full = 255 if size == 1 else 65535
-            cands.append({"offset": i, "fmt": fmt, "min": lo, "max": hi,
-                          "smooth": smooth, "score": (hi - lo) / full * (10 if smooth else 1)
-                          + (0.5 if size == 2 and smooth else 0)})
-    good = [c for c in cands if c["smooth"]]
-    if not good:
-        print("Couldn't find anything that moves like a pot. Is it assigned to an axis in the "
-              "configurator (Pot#1 Function)?")
+    best = analyze_pot(samples)
+    if best is None:
         return
-    best = max(good, key=lambda c: c["score"])
-    kind = {"<B": "8-bit", "<H": "16-bit", "<h": "16-bit signed"}[best["fmt"]]
-    print(f"Found the pot: byte {best['offset']}, {kind}, range {best['min']}-{best['max']}.")
     cfg = load_config()
     cfg["gain_pot"] = "raw"
-    cfg["gain_pot_raw"] = {k: best[k] for k in ("offset", "fmt", "min", "max")}
+    cfg["gain_pot_raw"] = best
     save_config(cfg)
     print("Master gain will follow this pot from now on (--gain-pot off to stop).")
 
@@ -1594,9 +1729,11 @@ def main():
     ap.add_argument("--calibrate", action="store_true", help="measure gravity across the travel")
     ap.add_argument("--tune", action="store_true", help="trim the curve by hand")
     ap.add_argument("--pitch-only", action="store_true", help="calibrate pitch only")
-    ap.add_argument("--grid", type=int, nargs="?", const=5, metavar="N",
-                    help="calibrate on an N x N grid of roll+pitch positions (default 5), so "
-                         "the force can depend on both axes together")
+    ap.add_argument("--grid", type=int, nargs="?", const=5, default=5, metavar="N",
+                    help="calibrate on an N x N grid of roll+pitch positions (default 5 x 5, "
+                         "3-9), so the force can depend on both axes together")
+    ap.add_argument("--per-axis", action="store_true",
+                    help="calibrate the old way, one axis at a time, instead of the grid")
     ap.add_argument("--gui", action="store_true",
                     help="start with the live window open (default when calibrating)")
     ap.add_argument("--no-gui", action="store_true", help="start with the live window hidden")
@@ -1623,7 +1760,9 @@ def main():
                     help="seconds between 'effect still alive?' checks, 0 = off")
     args = ap.parse_args()
     args.points = max(3, args.points)
-    if args.grid is not None:
+    if args.per_axis or args.pitch_only:
+        args.grid = None                     # the old one-axis-at-a-time calibration
+    else:
         args.grid = max(3, min(9, args.grid))
     if args.gain_pot or args.gain_range or args.beep or args.beep_step:
         cfg = load_config()
